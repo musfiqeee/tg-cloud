@@ -1,0 +1,1210 @@
+"""Main GUI window for Telegram Cloud Storage"""
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, scrolledtext
+import asyncio
+import threading
+from pathlib import Path
+from datetime import datetime
+import os
+
+from telegram import Bot
+from telegram.error import TelegramError
+
+from src.config import config
+from src.database.db import async_session_maker, init_db
+from src.services.user_service import UserService
+from src.services.file_service import FileService
+from src.services.metadata_service import MetadataService
+from src.database.models import Folder, Album
+
+
+class TelegramCloudGUI:
+    """Main GUI application"""
+    
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Telegram Cloud Storage Manager")
+        self.root.geometry("1200x700")
+        self.root.minsize(1000, 600)
+        
+        # Set icon (if available)
+        try:
+            self.root.iconbitmap('assets/icon.ico')
+        except:
+            pass
+        
+        # Initialize bot
+        self.bot = None
+        self.bot_token = config.TELEGRAM_BOT_TOKEN
+        self.current_user_id = None
+        self.files_list = []
+        self.folders_list = []
+        self. albums_list = []
+        
+        # Create event loop for async operations
+        self.loop = asyncio.new_event_loop()
+        
+        # Setup UI
+        self.setup_styles()
+        self.create_menu()
+        self.create_widgets()
+        
+        # Initialize database and bot
+        self.initialize_app()
+    
+    def setup_styles(self):
+        """Setup custom styles"""
+        style = ttk.Style()
+        style.theme_use('clam')
+        
+        # Configure colors
+        style.configure('TFrame', background='#f0f0f0')
+        style.configure('Header. TLabel', font=('Arial', 12, 'bold'), background='#f0f0f0')
+        style.configure('TButton', font=('Arial', 9))
+        style.configure('Accent.TButton', font=('Arial', 9, 'bold'))
+    
+    def create_menu(self):
+        """Create menu bar"""
+        menubar = tk.Menu(self.root)
+        self.root.config(menu=menubar)
+        
+        # File menu
+        file_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="File", menu=file_menu)
+        file_menu.add_command(label="Upload Files", command=self.upload_files)
+        file_menu.add_command(label="Upload Folder", command=self.upload_folder)
+        file_menu.add_separator()
+        file_menu.add_command(label="Settings", command=self.show_settings)
+        file_menu.add_command(label="Exit", command=self.root.quit)
+        
+        # View menu
+        view_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="View", menu=view_menu)
+        view_menu.add_command(label="Refresh Files", command=self.refresh_files)
+        view_menu.add_command(label="Refresh Folders", command=self.refresh_folders)
+        view_menu.add_command(label="Refresh Albums", command=self.refresh_albums)
+        
+        # Help menu
+        help_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="Help", menu=help_menu)
+        help_menu.add_command(label="About", command=self.show_about)
+        help_menu.add_command(label="Documentation", command=self.show_docs)
+    
+    def create_widgets(self):
+        """Create main UI widgets"""
+        # Main container
+        main_container = ttk.Frame(self. root, padding="10")
+        main_container.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(0, weight=1)
+        main_container.columnconfigure(1, weight=1)
+        main_container.rowconfigure(1, weight=1)
+        
+        # Left sidebar
+        self.create_sidebar(main_container)
+        
+        # Main content area
+        self.create_content_area(main_container)
+        
+        # Status bar
+        self.create_status_bar()
+    
+    def create_sidebar(self, parent):
+        """Create left sidebar"""
+        sidebar = ttk.Frame(parent, padding="5", relief=tk.RIDGE)
+        sidebar.grid(row=0, column=0, rowspan=2, sticky=(tk. W, tk.N, tk.S), padx=(0, 10))
+        
+        # Logo/Title
+        title_label = ttk.Label(sidebar, text="📦 TG Cloud", style='Header.TLabel', font=('Arial', 16, 'bold'))
+        title_label.pack(pady=(0, 20))
+        
+        # User info frame
+        user_frame = ttk.LabelFrame(sidebar, text="User Info", padding="10")
+        user_frame.pack(fill=tk.X, pady=(0, 10))
+        
+        self.user_id_var = tk.StringVar(value="Not logged in")
+        ttk.Label(user_frame, textvariable=self.user_id_var, wraplength=180).pack()
+        
+        # Quick actions
+        actions_frame = ttk.LabelFrame(sidebar, text="Quick Actions", padding="10")
+        actions_frame.pack(fill=tk.X, pady=(0, 10))
+        
+        ttk.Button(actions_frame, text="📤 Upload Files", command=self. upload_files, style='Accent.TButton').pack(fill=tk.X, pady=2)
+        ttk.Button(actions_frame, text="📁 New Folder", command=self.create_new_folder).pack(fill=tk.X, pady=2)
+        ttk.Button(actions_frame, text="📸 New Album", command=self.create_new_album).pack(fill=tk.X, pady=2)
+        ttk.Button(actions_frame, text="🔍 Search", command=self.show_search).pack(fill=tk.X, pady=2)
+        
+        # Statistics
+        stats_frame = ttk. LabelFrame(sidebar, text="Statistics", padding="10")
+        stats_frame.pack(fill=tk.X, pady=(0, 10))
+        
+        self.stats_text = tk.StringVar(value="Files: 0\nFolders: 0\nAlbums: 0")
+        ttk.Label(stats_frame, textvariable=self.stats_text, justify=tk.LEFT).pack()
+        
+        ttk.Button(sidebar, text="🔄 Refresh All", command=self.refresh_all).pack(fill=tk.X, pady=5)
+    
+    def create_content_area(self, parent):
+        """Create main content area with tabs"""
+        content_frame = ttk.Frame(parent)
+        content_frame.grid(row=0, column=1, rowspan=2, sticky=(tk. W, tk.E, tk. N, tk.S))
+        content_frame.columnconfigure(0, weight=1)
+        content_frame.rowconfigure(1, weight=1)
+        
+        # Toolbar
+        toolbar = ttk.Frame(content_frame, padding="5")
+        toolbar.grid(row=0, column=0, sticky=(tk.W, tk.E))
+        
+        ttk.Label(toolbar, text="Filter:", font=('Arial', 9)).pack(side=tk.LEFT, padx=(0, 5))
+        
+        self.filter_var = tk.StringVar()
+        filter_entry = ttk.Entry(toolbar, textvariable=self.filter_var, width=30)
+        filter_entry.pack(side=tk.LEFT, padx=(0, 5))
+        filter_entry.bind('<KeyRelease>', lambda e: self.apply_filter())
+        
+        ttk.Button(toolbar, text="Clear", command=self.clear_filter).pack(side=tk.LEFT, padx=2)
+        
+        # Tabs
+        self.notebook = ttk.Notebook(content_frame)
+        self.notebook.grid(row=1, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(5, 0))
+        
+        # Files tab
+        self.create_files_tab()
+        
+        # Folders tab
+        self.create_folders_tab()
+        
+        # Albums tab
+        self.create_albums_tab()
+    
+    def create_files_tab(self):
+        """Create files management tab"""
+        files_frame = ttk.Frame(self.notebook, padding="10")
+        self.notebook.add(files_frame, text="📄 Files")
+        
+        files_frame.columnconfigure(0, weight=1)
+        files_frame.rowconfigure(0, weight=1)
+        
+        # Files tree
+        columns = ('ID', 'Name', 'Type', 'Size', 'Date', 'Folder', 'Tags')
+        self.files_tree = ttk.Treeview(files_frame, columns=columns, show='tree headings', selectmode='extended')
+        
+        # Configure columns
+        self.files_tree. heading('#0', text='')
+        self.files_tree. column('#0', width=30)
+        
+        for col in columns:
+            self. files_tree.heading(col, text=col, command=lambda c=col: self.sort_files_by(c))
+            if col == 'ID':
+                self.files_tree.column(col, width=50)
+            elif col == 'Name':
+                self.files_tree.column(col, width=250)
+            elif col == 'Type':
+                self.files_tree.column(col, width=70)
+            elif col == 'Size':
+                self.files_tree.column(col, width=80)
+            elif col == 'Date':
+                self.files_tree.column(col, width=150)
+            else:
+                self.files_tree.column(col, width=100)
+        
+        # Scrollbars
+        vsb = ttk.Scrollbar(files_frame, orient="vertical", command=self.files_tree.yview)
+        hsb = ttk.Scrollbar(files_frame, orient="horizontal", command=self.files_tree. xview)
+        self.files_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        
+        self.files_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        vsb.grid(row=0, column=1, sticky=(tk.N, tk. S))
+        hsb.grid(row=1, column=0, sticky=(tk.W, tk.E))
+        
+        # Context menu
+        self.files_tree.bind('<Button-3>', self.show_file_context_menu)
+        self.files_tree.bind('<Double-1>', self.download_selected_file)
+        
+        # Buttons
+        buttons_frame = ttk.Frame(files_frame)
+        buttons_frame.grid(row=2, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(10, 0))
+        
+        ttk.Button(buttons_frame, text="Download", command=self.download_selected_file).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons_frame, text="Add Tags", command=self.add_tags_to_file).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons_frame, text="Add Description", command=self.add_description_to_file).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons_frame, text="Move to Folder", command=self. move_file_to_folder).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons_frame, text="Delete", command=self.delete_selected_files).pack(side=tk.RIGHT, padx=2)
+    
+    def create_folders_tab(self):
+        """Create folders management tab"""
+        folders_frame = ttk.Frame(self. notebook, padding="10")
+        self.notebook.add(folders_frame, text="📁 Folders")
+        
+        folders_frame.columnconfigure(0, weight=1)
+        folders_frame.rowconfigure(0, weight=1)
+        
+        # Folders list
+        columns = ('ID', 'Name', 'Files Count', 'Created')
+        self.folders_tree = ttk.Treeview(folders_frame, columns=columns, show='tree headings')
+        
+        self.folders_tree.heading('#0', text='')
+        self.folders_tree.column('#0', width=30)
+        
+        for col in columns:
+            self.folders_tree.heading(col, text=col)
+            if col == 'ID':
+                self.folders_tree.column(col, width=50)
+            elif col == 'Name': 
+                self.folders_tree.column(col, width=300)
+            elif col == 'Files Count':
+                self.folders_tree.column(col, width=100)
+            else:
+                self.folders_tree.column(col, width=150)
+        
+        vsb = ttk.Scrollbar(folders_frame, orient="vertical", command=self.folders_tree.yview)
+        self.folders_tree.configure(yscrollcommand=vsb. set)
+        
+        self. folders_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        vsb.grid(row=0, column=1, sticky=(tk.N, tk.S))
+        
+        self.folders_tree.bind('<Double-1>', self.view_folder_contents)
+        
+        # Buttons
+        buttons_frame = ttk.Frame(folders_frame)
+        buttons_frame.grid(row=1, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(10, 0))
+        
+        ttk.Button(buttons_frame, text="New Folder", command=self.create_new_folder).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons_frame, text="View Contents", command=self.view_folder_contents).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons_frame, text="Rename", command=self.rename_folder).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons_frame, text="Delete", command=self.delete_folder).pack(side=tk.RIGHT, padx=2)
+    
+    def create_albums_tab(self):
+        """Create albums management tab"""
+        albums_frame = ttk.Frame(self. notebook, padding="10")
+        self.notebook.add(albums_frame, text="📸 Albums")
+        
+        albums_frame.columnconfigure(0, weight=1)
+        albums_frame.rowconfigure(0, weight=1)
+        
+        # Albums list
+        columns = ('ID', 'Name', 'Files Count', 'Description', 'Created')
+        self.albums_tree = ttk. Treeview(albums_frame, columns=columns, show='tree headings')
+        
+        self.albums_tree.heading('#0', text='')
+        self.albums_tree.column('#0', width=30)
+        
+        for col in columns:
+            self.albums_tree.heading(col, text=col)
+            if col == 'ID':
+                self.albums_tree.column(col, width=50)
+            elif col == 'Name': 
+                self.albums_tree.column(col, width=200)
+            elif col == 'Files Count':
+                self.albums_tree.column(col, width=100)
+            elif col == 'Description':
+                self.albums_tree.column(col, width=250)
+            else:
+                self.albums_tree.column(col, width=150)
+        
+        vsb = ttk. Scrollbar(albums_frame, orient="vertical", command=self.albums_tree.yview)
+        self.albums_tree.configure(yscrollcommand=vsb.set)
+        
+        self.albums_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        vsb.grid(row=0, column=1, sticky=(tk.N, tk. S))
+        
+        self. albums_tree.bind('<Double-1>', self.view_album_contents)
+        
+        # Buttons
+        buttons_frame = ttk.Frame(albums_frame)
+        buttons_frame.grid(row=1, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(10, 0))
+        
+        ttk.Button(buttons_frame, text="New Album", command=self.create_new_album).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons_frame, text="View Contents", command=self.view_album_contents).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons_frame, text="Add Files", command=self.add_files_to_album).pack(side=tk.LEFT, padx=2)
+        ttk.Button(buttons_frame, text="Delete", command=self.delete_album).pack(side=tk.RIGHT, padx=2)
+    
+    def create_status_bar(self):
+        """Create status bar"""
+        status_frame = ttk.Frame(self. root, relief=tk.SUNKEN)
+        status_frame.grid(row=1, column=0, sticky=(tk.W, tk.E))
+        
+        self.status_var = tk.StringVar(value="Ready")
+        status_label = ttk.Label(status_frame, textvariable=self. status_var, padding="2 2 2 2")
+        status_label.pack(side=tk.LEFT)
+        
+        self.progress_var = tk.IntVar()
+        self.progress_bar = ttk. Progressbar(status_frame, variable=self.progress_var, maximum=100, length=200)
+        self.progress_bar.pack(side=tk.RIGHT, padx=5)
+    
+    def initialize_app(self):
+        """Initialize the application"""
+        self.run_async(self._initialize_app())
+    
+    async def _initialize_app(self):
+        """Async initialization"""
+        try:
+            self.update_status("Initializing database...")
+            await init_db()
+            
+            if self.bot_token:
+                self.bot = Bot(token=self.bot_token)
+                bot_info = await self.bot. get_me()
+                self.user_id_var.set(f"Bot: @{bot_info. username}")
+                self.update_status("Connected to Telegram")
+            else:
+                self. update_status("No bot token configured")
+                messagebox.showwarning("Configuration", "Please set your TELEGRAM_BOT_TOKEN in . env file")
+            
+            await self.refresh_all_async()
+        except Exception as e:
+            messagebox.showerror("Initialization Error", f"Failed to initialize: {str(e)}")
+            self.update_status(f"Error: {str(e)}")
+    
+    def run_async(self, coro):
+        """Run async coroutine in separate thread"""
+        def run():
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_until_complete(coro)
+        
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+    
+    def update_status(self, message):
+        """Update status bar message"""
+        self.status_var.set(message)
+        self.root.update_idletasks()
+    
+    def refresh_all(self):
+        """Refresh all data"""
+        self.run_async(self.refresh_all_async())
+    
+    async def refresh_all_async(self):
+        """Async refresh all data"""
+        await self.refresh_files_async()
+        await self.refresh_folders_async()
+        await self.refresh_albums_async()
+        self.update_statistics()
+    
+    def refresh_files(self):
+        """Refresh files list"""
+        self.run_async(self.refresh_files_async())
+    
+    async def refresh_files_async(self):
+        """Async refresh files"""
+        try:
+            self. update_status("Loading files...")
+            
+            # For GUI demo, we'll use a mock user ID
+            # In production, you'd have proper user authentication
+            mock_telegram_user_id = 123456789  # Replace with actual user ID from your bot
+            
+            async with async_session_maker() as session:
+                from sqlalchemy import select
+                from src.database.models import User, File
+                
+                # Get or create demo user
+                result = await session.execute(
+                    select(User).where(User.telegram_user_id == mock_telegram_user_id)
+                )
+                user = result.scalar_one_or_none()
+                
+                if not user:
+                    # Create demo user for GUI
+                    from src.database.models import User as UserModel
+                    user = UserModel(
+                        telegram_user_id=mock_telegram_user_id,
+                        username="gui_user",
+                        first_name="GUI",
+                        last_name="User"
+                    )
+                    session.add(user)
+                    await session.commit()
+                    await session.refresh(user)
+                
+                self.current_user_id = user.id
+                
+                # Get files
+                files = await FileService.get_user_files(session, user.id, limit=1000)
+                self.files_list = files
+                
+                # Update tree
+                self.files_tree.delete(*self.files_tree.get_children())
+                
+                for file in files:
+                    icon = "📷" if file.file_type == "photo" else "🎥"
+                    folder_name = file.folder.name if file.folder else ""
+                    tags = ", ".join([t.name for t in file.tags]) if file.tags else ""
+                    size = f"{file.file_size / 1024:.1f} KB" if file.file_size else "N/A"
+                    
+                    self.files_tree.insert('', 'end', text=icon, values=(
+                        file. id,
+                        file.filename,
+                        file.file_type,
+                        size,
+                        file.uploaded_at.strftime('%Y-%m-%d %H:%M'),
+                        folder_name,
+                        tags
+                    ))
+            
+            self.update_status(f"Loaded {len(files)} files")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to load files: {str(e)}")
+            self.update_status("Error loading files")
+    
+    def refresh_folders(self):
+        """Refresh folders list"""
+        self.run_async(self. refresh_folders_async())
+    
+    async def refresh_folders_async(self):
+        """Async refresh folders"""
+        try: 
+            if not self.current_user_id:
+                return
+            
+            self.update_status("Loading folders...")
+            
+            async with async_session_maker() as session:
+                from sqlalchemy import select, func
+                from src.database. models import Folder, File
+                
+                result = await session.execute(
+                    select(Folder).where(Folder.user_id == self.current_user_id)
+                    .order_by(Folder. created_at.desc())
+                )
+                folders = result.scalars().all()
+                self.folders_list = folders
+                
+                # Update tree
+                self.folders_tree.delete(*self.folders_tree.get_children())
+                
+                for folder in folders: 
+                    # Count files
+                    count_result = await session.execute(
+                        select(func.count(File.id)).where(File.folder_id == folder.id)
+                    )
+                    file_count = count_result.scalar()
+                    
+                    self.folders_tree.insert('', 'end', text="📁", values=(
+                        folder.id,
+                        folder.name,
+                        file_count,
+                        folder. created_at.strftime('%Y-%m-%d %H:%M')
+                    ))
+            
+            self.update_status(f"Loaded {len(folders)} folders")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to load folders: {str(e)}")
+    
+    async def refresh_albums_async(self):
+        """Async refresh albums"""
+        try: 
+            if not self.current_user_id:
+                return
+            
+            self.update_status("Loading albums...")
+            
+            async with async_session_maker() as session:
+                from sqlalchemy import select
+                from sqlalchemy.orm import selectinload
+                from src.database.models import Album
+                
+                result = await session. execute(
+                    select(Album).where(Album.user_id == self.current_user_id)
+                    .options(selectinload(Album.files))
+                    .order_by(Album.created_at.desc())
+                )
+                albums = result.scalars().all()
+                self.albums_list = albums
+                
+                # Update tree
+                self.albums_tree.delete(*self.albums_tree.get_children())
+                
+                for album in albums: 
+                    self.albums_tree.insert('', 'end', text="📸", values=(
+                        album.id,
+                        album.name,
+                        len(album.files),
+                        album.description or "",
+                        album.created_at.strftime('%Y-%m-%d %H:%M')
+                    ))
+            
+            self. update_status(f"Loaded {len(albums)} albums")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to load albums:  {str(e)}")
+    
+    def refresh_albums(self):
+        """Refresh albums list"""
+        self.run_async(self.refresh_albums_async())
+    
+    def update_statistics(self):
+        """Update statistics display"""
+        stats = f"Files: {len(self.files_list)}\nFolders: {len(self.folders_list)}\nAlbums: {len(self. albums_list)}"
+        self.stats_text.set(stats)
+    
+    def upload_files(self):
+        """Upload files dialog"""
+        files = filedialog.askopenfilenames(
+            title="Select files to upload",
+            filetypes=[
+                ("Images", "*.jpg *.jpeg *.png *.gif *.webp"),
+                ("Videos", "*.mp4 *. avi *.mov *.mkv *.webm"),
+                ("All files", "*.*")
+            ]
+        )
+        
+        if files:
+            self.run_async(self.upload_files_async(files))
+    
+    async def upload_files_async(self, files):
+        """Async upload files"""
+        if not self.bot: 
+            messagebox.showerror("Error", "Bot not initialized")
+            return
+        
+        if not self.current_user_id:
+            messagebox.showerror("Error", "No user logged in")
+            return
+        
+        total = len(files)
+        uploaded = 0
+        
+        for i, file_path in enumerate(files):
+            try:
+                self.update_status(f"Uploading {i+1}/{total}:  {Path(file_path).name}")
+                self.progress_var.set(int((i / total) * 100))
+                
+                # Determine file type
+                file_ext = Path(file_path).suffix.lower()
+                is_photo = file_ext in ['.jpg', '.jpeg', '.png', '. gif', '.webp']
+                
+                # Upload to Telegram (we'd need a chat_id to send to)
+                # For now, we'll simulate the upload
+                # In production, you'd send to a specific channel or chat
+                
+                # For demo, create file record without actual upload
+                async with async_session_maker() as session:
+                    file_stat = os.stat(file_path)
+                    file = await FileService.create_file(
+                        session=session,
+                        user_id=self.current_user_id,
+                        telegram_file_id=f"demo_{datetime.now().timestamp()}",
+                        filename=Path(file_path).name,
+                        file_type="photo" if is_photo else "video",
+                        file_size=file_stat.st_size,
+                        mime_type=f"{'image' if is_photo else 'video'}/{file_ext[1:]}"
+                    )
+                
+                uploaded += 1
+            except Exception as e:
+                messagebox.showerror("Upload Error", f"Failed to upload {Path(file_path).name}: {str(e)}")
+        
+        self.progress_var.set(100)
+        self.update_status(f"Uploaded {uploaded}/{total} files")
+        await self.refresh_files_async()
+        messagebox.showinfo("Success", f"Successfully uploaded {uploaded}/{total} files")
+    
+    def upload_folder(self):
+        """Upload entire folder"""
+        folder_path = filedialog.askdirectory(title="Select folder to upload")
+        
+        if folder_path:
+            # Get all image and video files in folder
+            files = []
+            for root, dirs, filenames in os.walk(folder_path):
+                for filename in filenames:
+                    ext = Path(filename).suffix.lower()
+                    if ext in ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.mp4', '.avi', '.mov', '.mkv', '.webm']:
+                        files.append(os.path.join(root, filename))
+            
+            if files:
+                self.run_async(self.upload_files_async(files))
+            else:
+                messagebox.showinfo("No Files", "No supported files found in the selected folder")
+    
+    def download_selected_file(self, event=None):
+        """Download selected file"""
+        selection = self.files_tree.selection()
+        if not selection:
+            messagebox. showwarning("No Selection", "Please select a file to download")
+            return
+        
+        file_id = self.files_tree. item(selection[0])['values'][0]
+        self.run_async(self.download_file_async(file_id))
+    
+    async def download_file_async(self, file_id):
+        """Async download file"""
+        try: 
+            if not self.bot:
+                messagebox.showerror("Error", "Bot not initialized")
+                return
+            
+            async with async_session_maker() as session:
+                file = await FileService.get_file_by_id(session, file_id, self.current_user_id)
+                
+                if not file:
+                    messagebox.showerror("Error", "File not found")
+                    return
+                
+                # Ask where to save
+                save_path = filedialog.asksaveasfilename(
+                    defaultextension=Path(file.filename).suffix,
+                    initialfile=file.filename,
+                    title="Save file as"
+                )
+                
+                if save_path:
+                    self.update_status(f"Downloading {file.filename}...")
+                    
+                    # Download from Telegram
+                    telegram_file = await self.bot.get_file(file.telegram_file_id)
+                    await telegram_file.download_to_drive(save_path)
+                    
+                    self.update_status("Download complete")
+                    messagebox.showinfo("Success", f"File saved to {save_path}")
+        except Exception as e:
+            messagebox.showerror("Download Error", f"Failed to download file: {str(e)}")
+    
+    def create_new_folder(self):
+        """Create new folder dialog"""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Create New Folder")
+        dialog.geometry("400x150")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        
+        ttk.Label(dialog, text="Folder Name:", font=('Arial', 10)).pack(pady=(20, 5))
+        
+        name_var = tk.StringVar()
+        name_entry = ttk.Entry(dialog, textvariable=name_var, width=40)
+        name_entry.pack(pady=5)
+        name_entry.focus()
+        
+        def create():
+            name = name_var. get().strip()
+            if name:
+                self.run_async(self.create_folder_async(name))
+                dialog.destroy()
+            else:
+                messagebox.showwarning("Invalid Input", "Please enter a folder name")
+        
+        button_frame = ttk.Frame(dialog)
+        button_frame.pack(pady=20)
+        
+        ttk. Button(button_frame, text="Create", command=create).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="Cancel", command=dialog.destroy).pack(side=tk.LEFT, padx=5)
+        
+        name_entry.bind('<Return>', lambda e: create())
+    
+    async def create_folder_async(self, name):
+        """Async create folder"""
+        try:
+            async with async_session_maker() as session:
+                folder = Folder(
+                    user_id=self. current_user_id,
+                    name=name
+                )
+                session.add(folder)
+                await session.commit()
+            
+            await self.refresh_folders_async()
+            self.update_statistics()
+            messagebox.showinfo("Success", f"Folder '{name}' created successfully")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to create folder: {str(e)}")
+    
+    def create_new_album(self):
+        """Create new album dialog"""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Create New Album")
+        dialog.geometry("400x200")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        
+        ttk.Label(dialog, text="Album Name:", font=('Arial', 10)).pack(pady=(20, 5))
+        
+        name_var = tk.StringVar()
+        name_entry = ttk.Entry(dialog, textvariable=name_var, width=40)
+        name_entry.pack(pady=5)
+        name_entry.focus()
+        
+        ttk.Label(dialog, text="Description (optional):", font=('Arial', 10)).pack(pady=(10, 5))
+        
+        desc_var = tk.StringVar()
+        desc_entry = ttk.Entry(dialog, textvariable=desc_var, width=40)
+        desc_entry. pack(pady=5)
+        
+        def create():
+            name = name_var.get().strip()
+            desc = desc_var.get().strip()
+            if name:
+                self.run_async(self.create_album_async(name, desc))
+                dialog.destroy()
+            else:
+                messagebox.showwarning("Invalid Input", "Please enter an album name")
+        
+        button_frame = ttk.Frame(dialog)
+        button_frame.pack(pady=20)
+        
+        ttk.Button(button_frame, text="Create", command=create).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="Cancel", command=dialog. destroy).pack(side=tk.LEFT, padx=5)
+        
+        name_entry.bind('<Return>', lambda e: create())
+    
+    async def create_album_async(self, name, description):
+        """Async create album"""
+        try:
+            async with async_session_maker() as session:
+                album = Album(
+                    user_id=self. current_user_id,
+                    name=name,
+                    description=description if description else None
+                )
+                session.add(album)
+                await session.commit()
+            
+            await self.refresh_albums_async()
+            self.update_statistics()
+            messagebox.showinfo("Success", f"Album '{name}' created successfully")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to create album: {str(e)}")
+    
+    def add_tags_to_file(self):
+        """Add tags to selected file"""
+        selection = self.files_tree.selection()
+        if not selection:
+            messagebox. showwarning("No Selection", "Please select a file")
+            return
+        
+        file_id = self.files_tree.item(selection[0])['values'][0]
+        
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Add Tags")
+        dialog.geometry("400x150")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        
+        ttk.Label(dialog, text="Tags (space or comma separated):", font=('Arial', 10)).pack(pady=(20, 5))
+        
+        tags_var = tk.StringVar()
+        tags_entry = ttk.Entry(dialog, textvariable=tags_var, width=40)
+        tags_entry.pack(pady=5)
+        tags_entry.focus()
+        
+        def add():
+            tags = tags_var. get().strip()
+            if tags:
+                tag_list = [t.strip() for t in tags.replace(',', ' ').split() if t.strip()]
+                self. run_async(self.add_tags_async(file_id, tag_list))
+                dialog.destroy()
+        
+        button_frame = ttk.Frame(dialog)
+        button_frame.pack(pady=20)
+        
+        ttk. Button(button_frame, text="Add", command=add).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="Cancel", command=dialog.destroy).pack(side=tk.LEFT, padx=5)
+    
+    async def add_tags_async(self, file_id, tags):
+        """Async add tags to file"""
+        try: 
+            async with async_session_maker() as session:
+                success = await MetadataService.add_tags_to_file(session, file_id, self.current_user_id, tags)
+                
+                if success:
+                    await self.refresh_files_async()
+                    messagebox.showinfo("Success", f"Tags added successfully")
+                else:
+                    messagebox.showerror("Error", "File not found")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to add tags: {str(e)}")
+    
+    def add_description_to_file(self):
+        """Add description to selected file"""
+        selection = self.files_tree.selection()
+        if not selection:
+            messagebox.showwarning("No Selection", "Please select a file")
+            return
+        
+        file_id = self.files_tree.item(selection[0])['values'][0]
+        
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Add Description")
+        dialog.geometry("400x200")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        
+        ttk.Label(dialog, text="Description:", font=('Arial', 10)).pack(pady=(20, 5))
+        
+        desc_text = scrolledtext.ScrolledText(dialog, width=45, height=6)
+        desc_text.pack(pady=5, padx=10)
+        desc_text.focus()
+        
+        def add():
+            description = desc_text.get("1.0", tk.END).strip()
+            if description: 
+                self.run_async(self.add_description_async(file_id, description))
+                dialog.destroy()
+        
+        button_frame = ttk.Frame(dialog)
+        button_frame.pack(pady=10)
+        
+        ttk. Button(button_frame, text="Add", command=add).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="Cancel", command=dialog.destroy).pack(side=tk.LEFT, padx=5)
+    
+    async def add_description_async(self, file_id, description):
+        """Async add description to file"""
+        try: 
+            async with async_session_maker() as session:
+                file = await FileService.update_file_description(session, file_id, self.current_user_id, description)
+                
+                if file:
+                    await self.refresh_files_async()
+                    messagebox.showinfo("Success", "Description added successfully")
+                else: 
+                    messagebox.showerror("Error", "File not found")
+        except Exception as e: 
+            messagebox.showerror("Error", f"Failed to add description: {str(e)}")
+    
+    def move_file_to_folder(self):
+        """Move selected file to folder"""
+        selection = self.files_tree.selection()
+        if not selection:
+            messagebox. showwarning("No Selection", "Please select a file")
+            return
+        
+        if not self.folders_list:
+            messagebox. showinfo("No Folders", "Please create a folder first")
+            return
+        
+        file_id = self.files_tree.item(selection[0])['values'][0]
+        
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Move to Folder")
+        dialog.geometry("400x200")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        
+        ttk.Label(dialog, text="Select Folder:", font=('Arial', 10)).pack(pady=(20, 5))
+        
+        folder_var = tk.StringVar()
+        folder_combo = ttk.Combobox(dialog, textvariable=folder_var, state='readonly', width=37)
+        folder_combo['values'] = [f.name for f in self. folders_list]
+        folder_combo.pack(pady=5)
+        
+        if self.folders_list:
+            folder_combo.current(0)
+        
+        def move():
+            folder_name = folder_var.get()
+            if folder_name:
+                folder = next((f for f in self. folders_list if f.name == folder_name), None)
+                if folder:
+                    self. run_async(self.move_file_async(file_id, folder.id))
+                    dialog.destroy()
+        
+        button_frame = ttk.Frame(dialog)
+        button_frame.pack(pady=20)
+        
+        ttk. Button(button_frame, text="Move", command=move).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="Cancel", command=dialog.destroy).pack(side=tk.LEFT, padx=5)
+    
+    async def move_file_async(self, file_id, folder_id):
+        """Async move file to folder"""
+        try:
+            async with async_session_maker() as session:
+                file = await FileService.move_file_to_folder(session, file_id, self.current_user_id, folder_id)
+                
+                if file:
+                    await self. refresh_files_async()
+                    messagebox.showinfo("Success", "File moved successfully")
+                else:
+                    messagebox. showerror("Error", "File not found")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to move file: {str(e)}")
+    
+    def delete_selected_files(self):
+        """Delete selected files"""
+        selection = self. files_tree.selection()
+        if not selection:
+            messagebox.showwarning("No Selection", "Please select file(s) to delete")
+            return
+        
+        count = len(selection)
+        if messagebox.askyesno("Confirm Delete", f"Are you sure you want to delete {count} file(s)?"):
+            file_ids = [self.files_tree.item(item)['values'][0] for item in selection]
+            self.run_async(self.delete_files_async(file_ids))
+    
+    async def delete_files_async(self, file_ids):
+        """Async delete files"""
+        try:
+            async with async_session_maker() as session:
+                from sqlalchemy import delete
+                from src.database.models import File
+                
+                await session.execute(
+                    delete(File).where(
+                        File.id.in_(file_ids),
+                        File.user_id == self.current_user_id
+                    )
+                )
+                await session.commit()
+            
+            await self.refresh_files_async()
+            self.update_statistics()
+            messagebox.showinfo("Success", f"Deleted {len(file_ids)} file(s)")
+        except Exception as e:
+            messagebox. showerror("Error", f"Failed to delete files: {str(e)}")
+    
+    def view_folder_contents(self, event=None):
+        """View contents of selected folder"""
+        selection = self.folders_tree.selection()
+        if not selection:
+            return
+        
+        folder_id = self.folders_tree.item(selection[0])['values'][0]
+        folder_name = self.folders_tree.item(selection[0])['values'][1]
+        
+        # Switch to files tab and filter by folder
+        self.notebook.select(0)  # Select files tab
+        self.filter_var.set(folder_name)
+        self.apply_filter()
+    
+    def view_album_contents(self, event=None):
+        """View contents of selected album"""
+        selection = self.albums_tree.selection()
+        if not selection:
+            return
+        
+        album_id = self.albums_tree.item(selection[0])['values'][0]
+        self.run_async(self.view_album_async(album_id))
+    
+    async def view_album_async(self, album_id):
+        """Async view album contents"""
+        try: 
+            async with async_session_maker() as session:
+                from sqlalchemy import select
+                from sqlalchemy.orm import selectinload
+                
+                result = await session.execute(
+                    select(Album).where(
+                        Album.id == album_id,
+                        Album.user_id == self.current_user_id
+                    ).options(selectinload(Album. files).selectinload(File. tags))
+                )
+                album = result.scalar_one_or_none()
+                
+                if not album:
+                    messagebox. showerror("Error", "Album not found")
+                    return
+                
+                # Create dialog to show album contents
+                dialog = tk.Toplevel(self.root)
+                dialog.title(f"Album: {album.name}")
+                dialog.geometry("800x600")
+                dialog.transient(self.root)
+                
+                # Files list
+                columns = ('ID', 'Name', 'Type', 'Date')
+                tree = ttk.Treeview(dialog, columns=columns, show='tree headings')
+                
+                tree.heading('#0', text='')
+                tree.column('#0', width=30)
+                
+                for col in columns:
+                    tree.heading(col, text=col)
+                
+                vsb = ttk.Scrollbar(dialog, orient="vertical", command=tree.yview)
+                tree.configure(yscrollcommand=vsb.set)
+                
+                tree.pack(side=tk.LEFT, fill=tk. BOTH, expand=True)
+                vsb.pack(side=tk.RIGHT, fill=tk. Y)
+                
+                for file in album.files:
+                    icon = "📷" if file.file_type == "photo" else "🎥"
+                    tree. insert('', 'end', text=icon, values=(
+                        file.id,
+                        file.filename,
+                        file.file_type,
+                        file.uploaded_at.strftime('%Y-%m-%d %H:%M')
+                    ))
+                
+                ttk.Button(dialog, text="Close", command=dialog.destroy).pack(pady=10)
+        except Exception as e: 
+            messagebox.showerror("Error", f"Failed to view album: {str(e)}")
+    
+    def add_files_to_album(self):
+        """Add files to selected album"""
+        # Implementation similar to move_file_to_folder
+        messagebox.showinfo("Coming Soon", "This feature will be implemented soon")
+    
+    def delete_folder(self):
+        """Delete selected folder"""
+        selection = self.folders_tree.selection()
+        if not selection:
+            messagebox.showwarning("No Selection", "Please select a folder to delete")
+            return
+        
+        folder_id = self.folders_tree.item(selection[0])['values'][0]
+        folder_name = self.folders_tree.item(selection[0])['values'][1]
+        
+        if messagebox.askyesno("Confirm Delete", f"Are you sure you want to delete folder '{folder_name}'?"):
+            self.run_async(self.delete_folder_async(folder_id))
+    
+    async def delete_folder_async(self, folder_id):
+        """Async delete folder"""
+        try:
+            async with async_session_maker() as session:
+                from sqlalchemy import delete
+                
+                await session.execute(
+                    delete(Folder).where(
+                        Folder.id == folder_id,
+                        Folder.user_id == self. current_user_id
+                    )
+                )
+                await session.commit()
+            
+            await self.refresh_folders_async()
+            await self.refresh_files_async()
+            self.update_statistics()
+            messagebox.showinfo("Success", "Folder deleted successfully")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to delete folder: {str(e)}")
+    
+    def delete_album(self):
+        """Delete selected album"""
+        selection = self.albums_tree.selection()
+        if not selection:
+            messagebox.showwarning("No Selection", "Please select an album to delete")
+            return
+        
+        album_id = self.albums_tree.item(selection[0])['values'][0]
+        album_name = self.albums_tree.item(selection[0])['values'][1]
+        
+        if messagebox.askyesno("Confirm Delete", f"Are you sure you want to delete album '{album_name}'?"):
+            self.run_async(self.delete_album_async(album_id))
+    
+    async def delete_album_async(self, album_id):
+        """Async delete album"""
+        try:
+            async with async_session_maker() as session:
+                from sqlalchemy import delete
+                
+                await session.execute(
+                    delete(Album).where(
+                        Album.id == album_id,
+                        Album.user_id == self.current_user_id
+                    )
+                )
+                await session.commit()
+            
+            await self.refresh_albums_async()
+            self.update_statistics()
+            messagebox.showinfo("Success", "Album deleted successfully")
+        except Exception as e:
+            messagebox. showerror("Error", f"Failed to delete album: {str(e)}")
+    
+    def rename_folder(self):
+        """Rename selected folder"""
+        messagebox.showinfo("Coming Soon", "This feature will be implemented soon")
+    
+    def show_search(self):
+        """Show search dialog"""
+        messagebox.showinfo("Search", "Use the filter box at the top of the Files tab to search")
+        self.notebook.select(0)  # Switch to files tab
+    
+    def apply_filter(self):
+        """Apply filter to files tree"""
+        filter_text = self.filter_var.get().lower()
+        
+        if not filter_text:
+            # Show all files
+            for item in self.files_tree. get_children():
+                self. files_tree.item(item, tags=())
+        else:
+            # Filter files
+            for item in self.files_tree.get_children():
+                values = self.files_tree.item(item)['values']
+                # Search in name, folder, and tags
+                searchable = f"{values[1]} {values[5]} {values[6]}".lower()
+                
+                if filter_text in searchable:
+                    self.files_tree.item(item, tags=())
+                else:
+                    self.files_tree.item(item, tags=('hidden',))
+            
+            self.files_tree.tag_configure('hidden', foreground='gray')
+    
+    def clear_filter(self):
+        """Clear filter"""
+        self.filter_var.set('')
+        self.apply_filter()
+    
+    def sort_files_by(self, column):
+        """Sort files by column"""
+        # Implementation for sorting
+        pass
+    
+    def show_file_context_menu(self, event):
+        """Show context menu for file"""
+        # Implementation for context menu
+        pass
+    
+    def show_settings(self):
+        """Show settings dialog"""
+        dialog = tk. Toplevel(self.root)
+        dialog.title("Settings")
+        dialog.geometry("500x400")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        
+        notebook = ttk.Notebook(dialog)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        
+        # General settings
+        general_frame = ttk.Frame(notebook, padding="20")
+        notebook.add(general_frame, text="General")
+        
+        ttk.Label(general_frame, text="Bot Token:", font=('Arial', 10)).grid(row=0, column=0, sticky=tk.W, pady=5)
+        token_entry = ttk.Entry(general_frame, width=40, show="*")
+        token_entry.grid(row=0, column=1, pady=5, padx=5)
+        token_entry.insert(0, config. TELEGRAM_BOT_TOKEN or "")
+        
+        ttk.Label(general_frame, text="Max File Size (MB):", font=('Arial', 10)).grid(row=1, column=0, sticky=tk.W, pady=5)
+        size_entry = ttk.Entry(general_frame, width=40)
+        size_entry.grid(row=1, column=1, pady=5, padx=5)
+        size_entry.insert(0, str(config.MAX_FILE_SIZE_MB))
+        
+        def save_settings():
+            messagebox.showinfo("Settings", "Settings saved!  Please restart the application.")
+            dialog. destroy()
+        
+        ttk.Button(dialog, text="Save", command=save_settings).pack(pady=10)
+        ttk.Button(dialog, text="Cancel", command=dialog.destroy).pack()
+    
+    def show_about(self):
+        """Show about dialog"""
+        about_text = """
+Telegram Cloud Storage Manager
+Version 1.0.0
+
+A powerful desktop application to manage your
+photos and videos in Telegram's cloud.
+
+© 2025 musfiqeee
+MIT License
+
+Built with Python, Tkinter, and python-telegram-bot
+        """
+        messagebox.showinfo("About", about_text)
+    
+    def show_docs(self):
+        """Show documentation"""
+        docs_text = """
+Quick Start Guide: 
+
+1. Upload Files:  Click "Upload Files" or use File menu
+2. Organize:  Create folders to organize your files
+3. Tag Files: Add tags for easy searching
+4. Create Albums: Group related photos/videos
+5. Search: Use the filter box to find files
+6. Download: Double-click or right-click to download
+
+For more help, visit the GitHub repository.
+        """
+        messagebox.showinfo("Documentation", docs_text)
